@@ -24,7 +24,7 @@ on:
         default: ''
         type: string
       disable_heavy_3d:
-        description: 'Disable heavy 3D emulators (Dreamcast, N64, Saturn, DS, etc.) — keeps Kodi, PS1 & PSP'
+        description: 'Disable heavy 3D emulators (Dreamcast, N64, Saturn, DS, etc.) — keeps Kodi, PS1 & standalone PSP'
         required: false
         default: true
         type: boolean
@@ -45,7 +45,6 @@ on:
         type: choice
         options:
           - ubuntu-latest
-          - ubuntu-24.04-arm
           - self-hosted
       create_release:
         description: 'Publish compiled .img.gz to GitHub Releases'
@@ -62,10 +61,11 @@ jobs:
     timeout-minutes: 355 # Stay safely under GitHub's 360m hard limit
 
     env:
-      WORK_DIR: ${{ github.workspace }}/batocera-src
-      DL_DIR: ${{ github.workspace }}/batocera-dl
-      CCACHE_DIR: ${{ github.workspace }}/batocera-ccache
-      OUTPUT_DIR: ${{ github.workspace }}/batocera-out
+      BUILD_ROOT: ${{ github.workspace }}/build-space
+      WORK_DIR: ${{ github.workspace }}/build-space/batocera-src
+      DL_DIR: ${{ github.workspace }}/build-space/batocera-dl
+      CCACHE_DIR: ${{ github.workspace }}/build-space/batocera-ccache
+      OUTPUT_DIR: ${{ github.workspace }}/build-space/batocera-out
 
     steps:
       # 1. Checkout custom overlays/patches only when needed (git clone handles SHA-256 repos cleanly)
@@ -80,22 +80,24 @@ jobs:
           HOST="${SERVER_URL#https://}"
           git clone --depth 1 --branch "$BRANCH" "https://x-access-token:${GH_TOKEN}@${HOST}/${REPO}.git" .
 
-      # 2. Reclaim ~35-40 GB of disk space on GitHub-hosted runners
-      - name: Free disk space on runner
+      # 2. Pool free space from / and /mnt into one large volume while keeping 12 GB free on /
+      - name: Maximize build disk space
         if: inputs.runner_type != 'self-hosted'
-        uses: endersonmenezes/free-disk-space@v4
+        uses: easimon/maximize-build-space@master
         with:
-          remove_android: true
-          remove_dotnet: true
-          remove_haskell: true
-          remove_tool_cache: true
-          remove_swap: false
-          rm_cmd: 'rmz'
-          rmz_version: '3.2.1'
+          root-reserve-mb: 12288
+          swap-size-mb: 2048
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+          build-mount-path: ${{ env.BUILD_ROOT }}
 
       - name: Prepare build directories
         run: |
-          mkdir -p "$DL_DIR" "$CCACHE_DIR" "$OUTPUT_DIR"
+          sudo mkdir -p "$DL_DIR" "$CCACHE_DIR" "$OUTPUT_DIR"
+          sudo chown -R "$(id -u):$(id -g)" "$BUILD_ROOT"
           df -h
 
       # 3. Restore downloaded source tarballs
@@ -163,7 +165,7 @@ jobs:
             echo "::warning::$BOARD_CFG not found; skipping single-board restriction."
           fi
 
-      # 8. Generate batocera.mk and strip selected heavy packages (keeps Kodi, PS1 & PSP)
+      # 8. Generate batocera.mk and strip selected heavy packages (keeps Kodi, PS1 & standalone PSP)
       - name: Configure batocera.mk and optional package stripping
         run: |
           cat <<EOF > "$WORK_DIR/batocera.mk"
@@ -172,13 +174,14 @@ jobs:
           DL_DIR := $DL_DIR
           OUTPUT_DIR := $OUTPUT_DIR
           CCACHE_DIR := $CCACHE_DIR
-          \$(call add-defconfig,BR2_CCACHE_INITIAL_SETUP="--max-size=7G")
+          \$(call add-defconfig,BR2_CCACHE_INITIAL_SETUP="--max-size=3G")
           EOF
 
           PKGS_TO_SKIP=""
 
           if [ "${{ inputs.disable_heavy_3d }}" = "true" ]; then
             PKGS_TO_SKIP="$PKGS_TO_SKIP \
+              BR2_PACKAGE_LIBRETRO_PPSSPP \
               BR2_PACKAGE_FLYCAST BR2_PACKAGE_LIBRETRO_FLYCAST \
               BR2_PACKAGE_BATOCERA_MUPEN64 BR2_PACKAGE_LIBRETRO_MUPEN64PLUS_NEXT BR2_PACKAGE_LIBRETRO_PARALLEL_N64 \
               BR2_PACKAGE_LIBRETRO_YABASANSHIRO BR2_PACKAGE_LIBRETRO_BEETLE_SATURN BR2_PACKAGE_LIBRETRO_KRONOS \
@@ -246,6 +249,8 @@ jobs:
           timeout --signal=SIGINT 315m make "${{ inputs.target_board }}-build"
           BUILD_EXIT=$?
           set -e
+
+          df -h
 
           if [ "$BUILD_EXIT" -eq 124 ]; then
             echo "build_status=checkpoint" >> "$GITHUB_OUTPUT"
