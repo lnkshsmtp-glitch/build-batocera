@@ -238,11 +238,13 @@ jobs:
           if ! make update-docker-image; then
             echo "Prebuilt Docker image unavailable; patching Dockerfile and building locally..."
             if [ -f docker/Dockerfile ]; then
-              sed -i 's/^apt-get upgrade -y/# skipped to prevent perl-base dpkg conflict/' docker/Dockerfile
-              sed -i '1i ENV DEBIAN_FRONTEND=noninteractive' docker/Dockerfile
+              sed -i 's/^[[:space:]]*apt-get upgrade -y/# skipped to prevent perl-base dpkg conflict/' docker/Dockerfile
+              sed -i '/^FROM /a ENV DEBIAN_FRONTEND=noninteractive' docker/Dockerfile
+              head -n 25 docker/Dockerfile
             fi
             make build-docker-image
           fi
+
 
       # 10. Pre-download source tarballs
       - name: Pre-download package sources
