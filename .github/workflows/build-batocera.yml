@@ -61,11 +61,10 @@ jobs:
     timeout-minutes: 355 # Stay safely under GitHub's 360m hard limit
 
     env:
-      BUILD_ROOT: ${{ github.workspace }}/build-space
-      WORK_DIR: ${{ github.workspace }}/build-space/batocera-src
-      DL_DIR: ${{ github.workspace }}/build-space/batocera-dl
-      CCACHE_DIR: ${{ github.workspace }}/build-space/batocera-ccache
-      OUTPUT_DIR: ${{ github.workspace }}/build-space/batocera-out
+      WORK_DIR: ${{ github.workspace }}/batocera-src
+      DL_DIR: ${{ github.workspace }}/batocera-dl
+      CCACHE_DIR: ${{ github.workspace }}/batocera-ccache
+      OUTPUT_DIR: ${{ github.workspace }}/batocera-out
 
     steps:
       # 1. Checkout custom overlays/patches only when needed (git clone handles SHA-256 repos cleanly)
@@ -80,25 +79,32 @@ jobs:
           HOST="${SERVER_URL#https://}"
           git clone --depth 1 --branch "$BRANCH" "https://x-access-token:${GH_TOKEN}@${HOST}/${REPO}.git" .
 
-      # 2. Pool free space from / and /mnt into one large volume while keeping 12 GB free on /
-      - name: Maximize build disk space
+      # 2. Reclaim maximum space directly on / (no LVM loop files)
+      - name: Free disk space directly on /
         if: inputs.runner_type != 'self-hosted'
-        uses: easimon/maximize-build-space@master
-        with:
-          root-reserve-mb: 12288
-          swap-size-mb: 2048
-          remove-dotnet: 'true'
-          remove-android: 'true'
-          remove-haskell: 'true'
-          remove-codeql: 'true'
-          remove-docker-images: 'true'
-          build-mount-path: ${{ env.BUILD_ROOT }}
+        run: |
+          echo "=== Disk space BEFORE cleanup ==="
+          df -h /
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /usr/local/.ghcup \
+            /opt/ghc \
+            /usr/share/swift \
+            /opt/hostedtoolcache \
+            /usr/local/share/boost \
+            /usr/local/share/powershell \
+            /usr/local/lib/node_modules \
+            /opt/az \
+            /usr/lib/jvm
+          docker system prune -af --volumes || true
+          sudo apt-get clean || true
+          echo "=== Disk space AFTER cleanup ==="
+          df -h /
 
       - name: Prepare build directories
         run: |
-          sudo mkdir -p "$DL_DIR" "$CCACHE_DIR" "$OUTPUT_DIR"
-          sudo chown -R "$(id -u):$(id -g)" "$BUILD_ROOT"
-          df -h
+          mkdir -p "$DL_DIR" "$CCACHE_DIR" "$OUTPUT_DIR"
 
       # 3. Restore downloaded source tarballs
       - name: Restore Buildroot download cache (dl/)
@@ -228,7 +234,7 @@ jobs:
           echo "=== Final batocera.mk ==="
           cat "$WORK_DIR/batocera.mk"
 
-      # 9. Pull official prebuilt Docker build container (or build locally with patched Dockerfile)
+      # 9. Pull official prebuilt Docker build container
       - name: Pull Batocera Docker build image
         working-directory: ${{ env.WORK_DIR }}
         env:
@@ -240,17 +246,17 @@ jobs:
             if [ -f docker/Dockerfile ]; then
               sed -i 's/^[[:space:]]*apt-get upgrade -y/# skipped to prevent perl-base dpkg conflict/' docker/Dockerfile
               sed -i '/^FROM /a ENV DEBIAN_FRONTEND=noninteractive' docker/Dockerfile
-              head -n 25 docker/Dockerfile
             fi
             make build-docker-image
           fi
-
+          df -h /
 
       # 10. Pre-download source tarballs
       - name: Pre-download package sources
         working-directory: ${{ env.WORK_DIR }}
         run: |
           make "${{ inputs.target_board }}-source"
+          df -h /
 
       # 11. Compile with a 315-minute soft timeout so caches always save on cold runs
       - name: Compile Batocera (${{ inputs.target_board }})
@@ -262,7 +268,7 @@ jobs:
           BUILD_EXIT=$?
           set -e
 
-          df -h
+          df -h /
 
           if [ "$BUILD_EXIT" -eq 124 ]; then
             echo "build_status=checkpoint" >> "$GITHUB_OUTPUT"
