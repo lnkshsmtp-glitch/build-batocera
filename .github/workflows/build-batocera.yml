@@ -1,0 +1,284 @@
+name: Build Custom Batocera Linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      batocera_ref:
+        description: 'Batocera branch, tag, or commit (e.g. master, v41, v40)'
+        required: true
+        default: 'master'
+        type: string
+      target_board:
+        description: 'Batocera build target (e.g. s905, rk3566, custom_board)'
+        required: true
+        default: 's905'
+        type: string
+      target_image:
+        description: 'Single board image to package (e.g. amlogic/s905/odroidc2). Leave empty for all.'
+        required: false
+        default: 'amlogic/s905/odroidc2'
+        type: string
+      overlay_name:
+        description: 'Folder under overlays/ and patches/ (leave empty for ODROID-C2)'
+        required: false
+        default: ''
+        type: string
+      disable_heavy_3d:
+        description: 'Disable heavy 3D emulators (Dreamcast, N64, Saturn, DS, etc.) — keeps Kodi, PS1 & PSP'
+        required: false
+        default: true
+        type: boolean
+      disable_mame:
+        description: 'Disable modern MAME (huge compile-time hog) — keeps FBNeo & MAME2003-Plus'
+        required: false
+        default: true
+        type: boolean
+      skip_packages:
+        description: 'Additional space-separated BR2_PACKAGE_* flags to disable (optional)'
+        required: false
+        default: ''
+        type: string
+      runner_type:
+        description: 'GitHub runner to use'
+        required: true
+        default: 'ubuntu-latest'
+        type: choice
+        options:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - self-hosted
+      create_release:
+        description: 'Publish compiled .img.gz to GitHub Releases'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-batocera:
+    runs-on: ${{ inputs.runner_type }}
+    timeout-minutes: 355 # Stay safely under GitHub's 360m hard limit
+
+    env:
+      WORK_DIR: ${{ github.workspace }}/batocera-src
+      DL_DIR: ${{ github.workspace }}/batocera-dl
+      CCACHE_DIR: ${{ github.workspace }}/batocera-ccache
+      OUTPUT_DIR: ${{ github.workspace }}/batocera-out
+
+    steps:
+      - name: Checkout custom overlays & patches
+        uses: actions/checkout@v4
+
+      # 1. Reclaim ~35-40 GB of disk space on GitHub-hosted runners
+      - name: Free disk space on runner
+        if: inputs.runner_type != 'self-hosted'
+        uses: endersonmenezes/free-disk-space@v4
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_tool_cache: true
+          remove_swap: false
+          rm_cmd: 'rmz'
+          rmz_version: '3.2.1'
+
+      - name: Prepare build directories
+        run: |
+          mkdir -p "$DL_DIR" "$CCACHE_DIR" "$OUTPUT_DIR"
+          df -h
+
+      # 2. Restore downloaded source tarballs
+      - name: Restore Buildroot download cache (dl/)
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.DL_DIR }}
+          key: batocera-dl-${{ inputs.batocera_ref }}-${{ inputs.target_board }}-${{ github.run_id }}
+          restore-keys: |
+            batocera-dl-${{ inputs.batocera_ref }}-${{ inputs.target_board }}-
+            batocera-dl-${{ inputs.batocera_ref }}-
+            batocera-dl-
+
+      # 3. Restore ccache (speeds up rebuilds and resumable runs)
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: batocera-ccache-${{ inputs.batocera_ref }}-${{ inputs.target_board }}-${{ github.run_id }}
+          restore-keys: |
+            batocera-ccache-${{ inputs.batocera_ref }}-${{ inputs.target_board }}-
+            batocera-ccache-${{ inputs.target_board }}-
+
+      # 4. Shallow clone Batocera + Buildroot submodule
+      - name: Clone batocera.linux (${{ inputs.batocera_ref }})
+        run: |
+          git clone --depth 1 --branch "${{ inputs.batocera_ref }}" \
+            https://github.com/batocera-linux/batocera.linux.git "$WORK_DIR"
+          cd "$WORK_DIR"
+          git submodule update --init --depth 1 --recursive
+
+      # 5. Apply custom board overlays and patches (skipped if overlay_name is empty)
+      - name: Apply custom overlays and patches
+        if: inputs.overlay_name != ''
+        run: |
+          OVERLAY_PATH="${{ github.workspace }}/overlays/${{ inputs.overlay_name }}"
+          PATCH_PATH="${{ github.workspace }}/patches/${{ inputs.overlay_name }}"
+
+          if [ -d "$OVERLAY_PATH" ]; then
+            echo "Copying overlay files from $OVERLAY_PATH..."
+            cp -rv "$OVERLAY_PATH/." "$WORK_DIR/"
+          fi
+
+          if [ -d "$PATCH_PATH" ]; then
+            echo "Applying patches from $PATCH_PATH..."
+            cd "$WORK_DIR"
+            for patch in "$PATCH_PATH"/*.patch; do
+              [ -e "$patch" ] || continue
+              echo "Applying $patch"
+              git apply --verbose "$patch"
+            done
+          fi
+
+      # 6. Restrict packaging to a single board image (saves 10-15+ GB disk space)
+      - name: Restrict build to a single board image
+        if: inputs.target_image != ''
+        run: |
+          BOARD_CFG="$WORK_DIR/configs/batocera-${{ inputs.target_board }}.board"
+          if [ -f "$BOARD_CFG" ]; then
+            echo "Restricting BR2_TARGET_BATOCERA_IMAGES to ${{ inputs.target_image }}"
+            sed -i '/^BR2_TARGET_BATOCERA_IMAGES=/d' "$BOARD_CFG"
+            echo 'BR2_TARGET_BATOCERA_IMAGES="${{ inputs.target_image }}"' >> "$BOARD_CFG"
+            tail -n 3 "$BOARD_CFG"
+          else
+            echo "::warning::$BOARD_CFG not found; skipping single-board restriction."
+          fi
+
+      # 7. Generate batocera.mk and strip selected heavy packages (keeps Kodi, PS1 & PSP)
+      - name: Configure batocera.mk and optional package stripping
+        run: |
+          cat <<EOF > "$WORK_DIR/batocera.mk"
+          BATCH_MODE := y
+          PARALLEL_BUILD := y
+          DL_DIR := $DL_DIR
+          OUTPUT_DIR := $OUTPUT_DIR
+          CCACHE_DIR := $CCACHE_DIR
+          EXTRA_OPTS := BR2_CCACHE_INITIAL_SETUP="--max-size=7G"
+          EOF
+
+          PKGS_TO_SKIP=""
+
+          if [ "${{ inputs.disable_heavy_3d }}" = "true" ]; then
+            PKGS_TO_SKIP="$PKGS_TO_SKIP \
+              BR2_PACKAGE_FLYCAST BR2_PACKAGE_LIBRETRO_FLYCAST \
+              BR2_PACKAGE_MUPEN64PLUS_CORE BR2_PACKAGE_LIBRETRO_MUPEN64PLUS_NEXT BR2_PACKAGE_LIBRETRO_PARALLEL_N64 \
+              BR2_PACKAGE_LIBRETRO_YABASANSHIRO BR2_PACKAGE_LIBRETRO_BEETLE_SATURN BR2_PACKAGE_LIBRETRO_KRONOS \
+              BR2_PACKAGE_MELONDS BR2_PACKAGE_LIBRETRO_MELONDS BR2_PACKAGE_LIBRETRO_DESMUME \
+              BR2_PACKAGE_DOLPHIN_EMU BR2_PACKAGE_PCSX2 BR2_PACKAGE_RPCS3 BR2_PACKAGE_DUCKSTATION"
+          fi
+
+          if [ "${{ inputs.disable_mame }}" = "true" ]; then
+            PKGS_TO_SKIP="$PKGS_TO_SKIP BR2_PACKAGE_MAME BR2_PACKAGE_LIBRETRO_MAME"
+          fi
+
+          if [ -n "${{ inputs.skip_packages }}" ]; then
+            PKGS_TO_SKIP="$PKGS_TO_SKIP ${{ inputs.skip_packages }}"
+          fi
+
+          SYS_CONFIG="$WORK_DIR/package/batocera/core/batocera-system/Config.in"
+          BOARD_CFG="$WORK_DIR/configs/batocera-${{ inputs.target_board }}.board"
+          COMMON_CFG="$WORK_DIR/configs/batocera-board.common"
+
+          for pkg in $PKGS_TO_SKIP; do
+            echo "Disabling $pkg..."
+            # Remove forced Kconfig select lines (exact token match so MAME2003_PLUS etc. are untouched)
+            if [ -f "$SYS_CONFIG" ]; then
+              sed -i -E "/^[[:space:]]*select[[:space:]]+${pkg}([[:space:]]|$)/d" "$SYS_CONFIG"
+            fi
+            # Remove direct board/common config assignments if present
+            [ -f "$BOARD_CFG" ] && sed -i -E "/^${pkg}=/d" "$BOARD_CFG"
+            [ -f "$COMMON_CFG" ] && sed -i -E "/^${pkg}=/d" "$COMMON_CFG"
+            # Explicitly unset in batocera.mk
+            echo "\$(call add-defconfig,# ${pkg} is not set)" >> "$WORK_DIR/batocera.mk"
+          done
+
+          echo "=== Final batocera.mk ==="
+          cat "$WORK_DIR/batocera.mk"
+
+      # 8. Pull official prebuilt Docker build container
+      - name: Pull Batocera Docker build image
+        working-directory: ${{ env.WORK_DIR }}
+        run: |
+          make update-docker-image || make build-docker-image
+
+      # 9. Pre-download source tarballs
+      - name: Pre-download package sources
+        working-directory: ${{ env.WORK_DIR }}
+        run: |
+          make "${{ inputs.target_board }}-source"
+
+      # 10. Compile with a 315-minute soft timeout so caches always save on cold runs
+      - name: Compile Batocera (${{ inputs.target_board }})
+        id: compile
+        working-directory: ${{ env.WORK_DIR }}
+        run: |
+          set +e
+          timeout --signal=SIGINT 315m make "${{ inputs.target_board }}-build"
+          BUILD_EXIT=$?
+          set -e
+
+          if [ "$BUILD_EXIT" -eq 124 ]; then
+            echo "build_status=checkpoint" >> "$GITHUB_OUTPUT"
+            echo "::warning::Soft timeout reached at 315m. Caches will be saved—re-run the workflow to finish!"
+          elif [ "$BUILD_EXIT" -ne 0 ]; then
+            echo "build_status=failed" >> "$GITHUB_OUTPUT"
+            exit "$BUILD_EXIT"
+          else
+            echo "build_status=success" >> "$GITHUB_OUTPUT"
+          fi
+
+      # 11. Collect compiled image(s) and generate SHA256 checksums
+      - name: Prepare release artifacts
+        if: steps.compile.outputs.build_status == 'success'
+        run: |
+          BASE_IMG_DIR="$OUTPUT_DIR/${{ inputs.target_board }}/images/batocera/images"
+          if [ -n "${{ inputs.target_image }}" ]; then
+            BOARD_SUBDIR=$(basename "${{ inputs.target_image }}")
+            SEARCH_DIR="$BASE_IMG_DIR/$BOARD_SUBDIR"
+          else
+            SEARCH_DIR="$BASE_IMG_DIR"
+          fi
+
+          mkdir -p "${{ github.workspace }}/release-files"
+          find "$SEARCH_DIR" -type f \( -name "*.img.gz" -o -name "boot.tar.xz" \) \
+            -exec cp -v {} "${{ github.workspace }}/release-files/" \;
+
+          cd "${{ github.workspace }}/release-files"
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload Build Artifact
+        if: steps.compile.outputs.build_status == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: batocera-${{ inputs.target_board }}-${{ inputs.batocera_ref }}
+          path: ${{ github.workspace }}/release-files/*
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: steps.compile.outputs.build_status == 'success' && inputs.create_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "batocera-${{ inputs.target_board }}-${{ inputs.batocera_ref }}-${{ github.run_number }}"
+          name: "Batocera ${{ inputs.batocera_ref }} (${{ inputs.target_board }}) #${{ github.run_number }}"
+          body: |
+            Automated build of Batocera Linux.
+            - **Ref:** `${{ inputs.batocera_ref }}`
+            - **Target:** `${{ inputs.target_board }}`
+            - **Image:** `${{ inputs.target_image || 'all' }}`
+            - **Overlay:** `${{ inputs.overlay_name || 'none' }}`
+            - **Disable Heavy 3D:** `${{ inputs.disable_heavy_3d }}`
+            - **Disable Modern MAME:** `${{ inputs.disable_mame }}`
+          files: ${{ github.workspace }}/release-files/*
+          draft: false
+          prerelease: true
