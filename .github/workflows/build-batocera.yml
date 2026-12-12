@@ -70,6 +70,8 @@ jobs:
     steps:
       - name: Checkout custom overlays & patches
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
 
       # 1. Reclaim ~35-40 GB of disk space on GitHub-hosted runners
       - name: Free disk space on runner
