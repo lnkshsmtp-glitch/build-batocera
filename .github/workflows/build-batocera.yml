@@ -197,9 +197,20 @@ jobs:
 
           for pkg in $PKGS_TO_SKIP; do
             echo "Disabling $pkg..."
-            # Remove forced Kconfig select lines (exact token match so MAME2003_PLUS etc. are untouched)
+            # Remove forced Kconfig select lines AND any backslash-continued lines
             if [ -f "$SYS_CONFIG" ]; then
-              sed -i -E "/^[[:space:]]*select[[:space:]]+${pkg}([[:space:]]|$)/d" "$SYS_CONFIG"
+              awk -v pkg="$pkg" '
+                BEGIN { skip = 0 }
+                skip {
+                  if ($0 !~ /\\[[:space:]]*$/) skip = 0
+                  next
+                }
+                $0 ~ "^[[:space:]]*select[[:space:]]+" pkg "([[:space:]]|$)" {
+                  if ($0 ~ /\\[[:space:]]*$/) skip = 1
+                  next
+                }
+                { print }
+              ' "$SYS_CONFIG" > "${SYS_CONFIG}.tmp" && mv "${SYS_CONFIG}.tmp" "$SYS_CONFIG"
             fi
             # Remove direct board/common config assignments if present
             [ -f "$BOARD_CFG" ] && sed -i -E "/^${pkg}=/d" "$BOARD_CFG"
