@@ -228,11 +228,21 @@ jobs:
           echo "=== Final batocera.mk ==="
           cat "$WORK_DIR/batocera.mk"
 
-      # 9. Pull official prebuilt Docker build container
+      # 9. Pull official prebuilt Docker build container (or build locally with patched Dockerfile)
       - name: Pull Batocera Docker build image
         working-directory: ${{ env.WORK_DIR }}
+        env:
+          BUILDKIT_PROGRESS: plain
         run: |
-          make update-docker-image || make build-docker-image
+          df -h /
+          if ! make update-docker-image; then
+            echo "Prebuilt Docker image unavailable; patching Dockerfile and building locally..."
+            if [ -f docker/Dockerfile ]; then
+              sed -i 's/^apt-get upgrade -y/# skipped to prevent perl-base dpkg conflict/' docker/Dockerfile
+              sed -i '1i ENV DEBIAN_FRONTEND=noninteractive' docker/Dockerfile
+            fi
+            make build-docker-image
+          fi
 
       # 10. Pre-download source tarballs
       - name: Pre-download package sources
