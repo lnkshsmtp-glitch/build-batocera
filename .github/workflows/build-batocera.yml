@@ -19,7 +19,7 @@ on:
         default: 'amlogic/s905/odroidc2'
         type: string
       overlay_name:
-        description: 'Folder under overlays/ and patches/ (leave empty for ODROID-C2)'
+        description: 'Folder under overlays/ and patches/ (leave empty for stock ODROID-C2)'
         required: false
         default: ''
         type: string
@@ -68,16 +68,19 @@ jobs:
       OUTPUT_DIR: ${{ github.workspace }}/batocera-out
 
     steps:
+      # 1. Checkout custom overlays/patches only when needed (git clone handles SHA-256 repos cleanly)
       - name: Checkout custom overlays & patches
         if: inputs.overlay_name != ''
-        uses: actions/checkout@v4
         env:
-          GIT_DEFAULT_HASH: sha256
-        with:
-          ref: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          HOST="${SERVER_URL#https://}"
+          git clone --depth 1 --branch "$BRANCH" "https://x-access-token:${GH_TOKEN}@${HOST}/${REPO}.git" .
 
-
-      # 1. Reclaim ~35-40 GB of disk space on GitHub-hosted runners
+      # 2. Reclaim ~35-40 GB of disk space on GitHub-hosted runners
       - name: Free disk space on runner
         if: inputs.runner_type != 'self-hosted'
         uses: endersonmenezes/free-disk-space@v4
@@ -95,7 +98,7 @@ jobs:
           mkdir -p "$DL_DIR" "$CCACHE_DIR" "$OUTPUT_DIR"
           df -h
 
-      # 2. Restore downloaded source tarballs
+      # 3. Restore downloaded source tarballs
       - name: Restore Buildroot download cache (dl/)
         uses: actions/cache@v4
         with:
@@ -106,7 +109,7 @@ jobs:
             batocera-dl-${{ inputs.batocera_ref }}-
             batocera-dl-
 
-      # 3. Restore ccache (speeds up rebuilds and resumable runs)
+      # 4. Restore ccache (speeds up rebuilds and resumable runs)
       - name: Restore ccache
         uses: actions/cache@v4
         with:
@@ -116,7 +119,7 @@ jobs:
             batocera-ccache-${{ inputs.batocera_ref }}-${{ inputs.target_board }}-
             batocera-ccache-${{ inputs.target_board }}-
 
-      # 4. Shallow clone Batocera + Buildroot submodule
+      # 5. Shallow clone Batocera + Buildroot submodule
       - name: Clone batocera.linux (${{ inputs.batocera_ref }})
         run: |
           git clone --depth 1 --branch "${{ inputs.batocera_ref }}" \
@@ -124,7 +127,7 @@ jobs:
           cd "$WORK_DIR"
           git submodule update --init --depth 1 --recursive
 
-      # 5. Apply custom board overlays and patches (skipped if overlay_name is empty)
+      # 6. Apply custom board overlays and patches (skipped if overlay_name is empty)
       - name: Apply custom overlays and patches
         if: inputs.overlay_name != ''
         run: |
@@ -146,7 +149,7 @@ jobs:
             done
           fi
 
-      # 6. Restrict packaging to a single board image (saves 10-15+ GB disk space)
+      # 7. Restrict packaging to a single board image (saves 10-15+ GB disk space)
       - name: Restrict build to a single board image
         if: inputs.target_image != ''
         run: |
@@ -160,7 +163,7 @@ jobs:
             echo "::warning::$BOARD_CFG not found; skipping single-board restriction."
           fi
 
-      # 7. Generate batocera.mk and strip selected heavy packages (keeps Kodi, PS1 & PSP)
+      # 8. Generate batocera.mk and strip selected heavy packages (keeps Kodi, PS1 & PSP)
       - name: Configure batocera.mk and optional package stripping
         run: |
           cat <<EOF > "$WORK_DIR/batocera.mk"
@@ -169,7 +172,7 @@ jobs:
           DL_DIR := $DL_DIR
           OUTPUT_DIR := $OUTPUT_DIR
           CCACHE_DIR := $CCACHE_DIR
-          EXTRA_OPTS := BR2_CCACHE_INITIAL_SETUP="--max-size=7G"
+          \$(call add-defconfig,BR2_CCACHE_INITIAL_SETUP="--max-size=7G")
           EOF
 
           PKGS_TO_SKIP=""
@@ -177,7 +180,7 @@ jobs:
           if [ "${{ inputs.disable_heavy_3d }}" = "true" ]; then
             PKGS_TO_SKIP="$PKGS_TO_SKIP \
               BR2_PACKAGE_FLYCAST BR2_PACKAGE_LIBRETRO_FLYCAST \
-              BR2_PACKAGE_MUPEN64PLUS_CORE BR2_PACKAGE_LIBRETRO_MUPEN64PLUS_NEXT BR2_PACKAGE_LIBRETRO_PARALLEL_N64 \
+              BR2_PACKAGE_BATOCERA_MUPEN64 BR2_PACKAGE_LIBRETRO_MUPEN64PLUS_NEXT BR2_PACKAGE_LIBRETRO_PARALLEL_N64 \
               BR2_PACKAGE_LIBRETRO_YABASANSHIRO BR2_PACKAGE_LIBRETRO_BEETLE_SATURN BR2_PACKAGE_LIBRETRO_KRONOS \
               BR2_PACKAGE_MELONDS BR2_PACKAGE_LIBRETRO_MELONDS BR2_PACKAGE_LIBRETRO_DESMUME \
               BR2_PACKAGE_DOLPHIN_EMU BR2_PACKAGE_PCSX2 BR2_PACKAGE_RPCS3 BR2_PACKAGE_DUCKSTATION"
@@ -222,19 +225,19 @@ jobs:
           echo "=== Final batocera.mk ==="
           cat "$WORK_DIR/batocera.mk"
 
-      # 8. Pull official prebuilt Docker build container
+      # 9. Pull official prebuilt Docker build container
       - name: Pull Batocera Docker build image
         working-directory: ${{ env.WORK_DIR }}
         run: |
           make update-docker-image || make build-docker-image
 
-      # 9. Pre-download source tarballs
+      # 10. Pre-download source tarballs
       - name: Pre-download package sources
         working-directory: ${{ env.WORK_DIR }}
         run: |
           make "${{ inputs.target_board }}-source"
 
-      # 10. Compile with a 315-minute soft timeout so caches always save on cold runs
+      # 11. Compile with a 315-minute soft timeout so caches always save on cold runs
       - name: Compile Batocera (${{ inputs.target_board }})
         id: compile
         working-directory: ${{ env.WORK_DIR }}
@@ -254,7 +257,7 @@ jobs:
             echo "build_status=success" >> "$GITHUB_OUTPUT"
           fi
 
-      # 11. Collect compiled image(s) and generate SHA256 checksums
+      # 12. Collect compiled image(s) and generate SHA256 checksums
       - name: Prepare release artifacts
         if: steps.compile.outputs.build_status == 'success'
         run: |
